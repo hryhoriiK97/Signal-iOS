@@ -166,6 +166,14 @@ extension FullTextSearchIndexer {
         guard let ftsContent = indexableContent(for: message, tx: tx) else {
             return
         }
+        insert(uniqueId: message.uniqueId, ftsContent: ftsContent, tx: tx)
+    }
+
+    private static func insert(
+        uniqueId: String,
+        ftsContent: String,
+        tx: DBWriteTransaction,
+    ) {
         executeUpdate(
             sql: """
             INSERT INTO \(contentTableName)
@@ -173,7 +181,7 @@ extension FullTextSearchIndexer {
             VALUES
             (?, ?, ?)
             """,
-            arguments: [legacyCollectionName, message.uniqueId, ftsContent],
+            arguments: [legacyCollectionName, uniqueId, ftsContent],
             tx: tx,
         )
     }
@@ -182,8 +190,40 @@ extension FullTextSearchIndexer {
         _ message: TSMessage,
         tx: DBWriteTransaction,
     ) {
+        let ftsContent = indexableContent(for: message, tx: tx)
+
+        // Most updates don't change the indexed content, and rewriting the FTS
+        // row is expensive (secure-delete is enabled), so skip it when the
+        // content table already has this content. This compares against the
+        // content table, not the FTS index, so it won't rewrite a drifted FTS
+        // entry. A message with no content-table row is still inserted.
+        do {
+            if try fetchIndexedContent(for: message, tx: tx) == ftsContent {
+                return
+            }
+        } catch {
+            // Fall through and reindex, as if the content had changed.
+            owsFailDebug("Failed to fetch indexed content! \(error.grdbErrorForLogging)")
+        }
+
         delete(message, tx: tx)
-        insert(message, tx: tx)
+        if let ftsContent {
+            insert(uniqueId: message.uniqueId, ftsContent: ftsContent, tx: tx)
+        }
+    }
+
+    /// The content in the content table for `message`, or `nil` if it isn't indexed.
+    private static func fetchIndexedContent(
+        for message: TSMessage,
+        tx: DBReadTransaction,
+    ) throws -> String? {
+        let statement = try tx.database.cachedStatement(sql: """
+            SELECT \(ftsContentColumn)
+            FROM \(contentTableName)
+            WHERE \(uniqueIdColumn) == ?
+            AND \(collectionColumn) == ?
+            """)
+        return try String.fetchOne(statement, arguments: [message.uniqueId, legacyCollectionName])
     }
 
     public static func delete(
